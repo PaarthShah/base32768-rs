@@ -1,174 +1,221 @@
-#[macro_use]
-extern crate lazy_static;
+mod lookups;
+#[cfg(feature = "extension-module")]
+mod python;
 
-use std::error::Error;
-use std::mem;
+use std::fmt;
+use std::sync::LazyLock;
 
-mod data;
-pub mod errors;
-mod bits_to_bits;
+const MASK_15: u128 = 0x7FFF;
 
-static POINT_LEN: usize = 15;
+static TABLES: LazyLock<lookups::Tables> = LazyLock::new(lookups::init);
 
-struct LookupTables {
-    lookup_encode: Vec<Box<[u16]>>,
-    lookup_decode: Vec<Box<[u16]>>,
+#[derive(Debug)]
+pub enum Error {
+    UnrecognisedCharacter(char),
+    SecondaryBeforeEnd(usize),
+    PaddingMismatch,
 }
 
-macro_rules! gen_repertoires {
-    ($n:expr, $e:ident, $d:ident) => {
-        let rep_encode_len = $n.len() * (data::BLOCK_SIZE as usize);
-        let rep_decode_len = calc_max_size($n);
-        let mut encode_rep = Vec::with_capacity(rep_encode_len);
-        let mut decode_rep = Vec::with_capacity(rep_decode_len);
-        encode_rep.resize(rep_encode_len, 0u16);
-        decode_rep.resize(rep_decode_len, std::u16::MAX);
-
-        build_repertoire($n, &mut encode_rep, &mut decode_rep);
-        $e.push(encode_rep.into_boxed_slice());
-        $d.push(decode_rep.into_boxed_slice());
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::UnrecognisedCharacter(c) => {
+                write!(f, "Unrecognised Base32768 character: {c}")
+            }
+            Error::SecondaryBeforeEnd(pos) => {
+                write!(
+                    f,
+                    "Secondary character found before end of input at position {pos}"
+                )
+            }
+            Error::PaddingMismatch => write!(f, "Padding mismatch"),
+        }
     }
 }
 
-// TODO: Generate these tables at compile time
-lazy_static! {
-    static ref LOOKUP_TABLES: LookupTables = {
-        let mut encode_table = Vec::new();
-        let mut decode_table = Vec::new();
+impl std::error::Error for Error {}
 
-        #[inline(always)]
-        fn calc_max_size(block_start: &str) -> usize {
-            let max_char = block_start.chars().max().unwrap();
-            let mut b = [0u16; 1];
-            max_char.encode_utf16(&mut b);
-
-            (b[0] as usize) * (data::BLOCK_SIZE as usize)
-        }
-
-        fn build_repertoire(start_chars: &str, encode: &mut Vec<u16>, decode: &mut Vec<u16>) {
-            let mut i = 0;
-            for c in start_chars.chars() {
-                if c.len_utf16() != 1 {
-                    panic!("Got unexpected unicode len for block start character {}", c);
-                }
-
-                let mut b = [0; 1];
-                c.encode_utf16(&mut b);
-
-                let block_start_codepoint = b[0];
-                let block_start_k = data::BLOCK_SIZE * i;
-                for offset in 0..data::BLOCK_SIZE {
-                    let code_point = block_start_codepoint + offset;
-                    let k = block_start_k + offset;
-                    encode[k as usize] = code_point;
-                    decode[code_point as usize] = k;
-                }
-
-                i += 1;
-            }
-        }
-
-        gen_repertoires!(data::BLOCK_START_0, encode_table, decode_table);
-        gen_repertoires!(data::BLOCK_START_1, encode_table, decode_table);
-
-        LookupTables{
-            lookup_encode: encode_table,
-            lookup_decode: decode_table,
-        }
-    };
-}
-
-/// Encodes a slice of binary data into a UTF String
-/// # Examples
-///
-/// ```
-/// let data = [72u8, 101u8, 108u8, 108u8, 111u8];
-/// let encoded = base32768::encode(&data).unwrap();
-/// println!("Encoded message: {}", encoded);
-/// ```
-pub fn encode(buf: &[u8]) -> Result<String, errors::Base32768Error> {
-    let resized_bytes = bits_to_bits::resize_bytes(buf, 8, POINT_LEN);
-    let mut output = Vec::<u16>::new();
-
-    for idx in 0..resized_bytes.len() {
-        let b = &resized_bytes[idx];
-        let mut bytes = b.bytes;
-        let mut bits = b.bits;
-        if bits != POINT_LEN {
-            if idx != resized_bytes.len() - 1 {
-                return Err(errors::Base32768Error::new("Found partial byte midway through stream".to_owned()))
-            }
-
-            let pad_bits = (POINT_LEN - bits) % 8;
-            bytes = (bytes << pad_bits) + ((1 << pad_bits) - 1);
-            bits += pad_bits;
-        }
-
-        let repertoire = (POINT_LEN - bits) / 8;
-        let encode_table = LOOKUP_TABLES.lookup_encode.get(repertoire);
-        if let None = encode_table {
-            return Err(errors::Base32768Error::new(format!("Unrecognized `repertoire` {}", repertoire)));
-        }
-        let code_point = encode_table.unwrap().get(bytes as usize);
-        if let None = code_point {
-            return Err(errors::Base32768Error::new(format!("Can't encode {}", bytes)));
-        }
-
-        output.push(*code_point.unwrap());
-    };
-
-    let string = String::from_utf16(&output);
-    if let Err(e) = string {
-        return Err(errors::Base32768Error::new(format!("Error encoding {}", e.description())));
+/// Encodes a slice of binary data into a base32768 string.
+pub fn encode(data: &[u8]) -> String {
+    if data.is_empty() {
+        return String::new();
     }
-    
-    Ok(string.unwrap())
-}
 
-/// Decodes a UTF String into a slice of binary data
-/// # Examples
-///
-/// ```
-/// let data = "䩲腻㐿";
-/// let mut decoded = Vec::<u8>::new();
-/// base32768::decode(&data, &mut decoded).unwrap();
-/// println!("Decoded message: {}", String::from_utf8(decoded).unwrap());
-/// ```
-pub fn decode(in_str: &str, out_vec: &mut Vec<u8>) -> Result<(), errors::Base32768Error> {
-    let mut ks = Vec::<u16>::new();
-    let mut last_bytes_bits = 15;
+    let tables = &*TABLES;
+    let enc15 = &*tables.encode_15;
+    let enc7 = &*tables.encode_7;
 
-    for (byte_offset, c) in in_str.char_indices() {
-        if c.len_utf16() != 1 {
-            return Err(errors::Base32768Error::new("Got invalid length for encoded character".to_owned()));
+    let n = data.len();
+    let max_chars = (n * 8).div_ceil(15) + 1;
+    let mut output: Vec<u16> = Vec::with_capacity(max_chars);
+
+    // Process 15-byte blocks (120 bits = 8 × 15-bit chars) via u128
+    let mut i = 0;
+    while i + 15 <= n {
+        let mut buf = [0u8; 16];
+        buf[1..16].copy_from_slice(&data[i..i + 15]);
+        let v = u128::from_be_bytes(buf);
+
+        output.extend_from_slice(&[
+            enc15[((v >> 105) & MASK_15) as usize],
+            enc15[((v >> 90) & MASK_15) as usize],
+            enc15[((v >> 75) & MASK_15) as usize],
+            enc15[((v >> 60) & MASK_15) as usize],
+            enc15[((v >> 45) & MASK_15) as usize],
+            enc15[((v >> 30) & MASK_15) as usize],
+            enc15[((v >> 15) & MASK_15) as usize],
+            enc15[(v & MASK_15) as usize],
+        ]);
+        i += 15;
+    }
+
+    // Handle remainder (1-14 bytes)
+    if i < n {
+        let rem = &data[i..];
+        let rem_bits = rem.len() * 8;
+        let mut buf = [0u8; 16];
+        buf[16 - rem.len()..].copy_from_slice(rem);
+        let v = u128::from_be_bytes(buf);
+
+        let mut pos = rem_bits;
+        while pos >= 15 {
+            pos -= 15;
+            output.push(enc15[((v >> pos) & MASK_15) as usize]);
         }
 
-        let mut b = [0; 1];
-        c.encode_utf16(&mut b);
-
-        for key in 0..LOOKUP_TABLES.lookup_decode.len() {
-            if let Some(k) = LOOKUP_TABLES.lookup_decode[key].get(b[0] as usize) {
-                if *k != std::u16::MAX {
-                    if key != 0 {
-                        if byte_offset != in_str.len() - 2 {
-                            return Err(errors::Base32768Error::new("Got padding character in the middle of the stream".to_owned()));
-                        } else {
-                            last_bytes_bits = POINT_LEN - 8 * key;
-                        }
-                    }
-                    ks.push(*k);
-                }
+        if pos > 0 {
+            let z = (v & ((1u128 << pos) - 1)) as u16;
+            if pos > 7 {
+                let pad = 15 - pos;
+                output.push(enc15[((z << pad) | ((1u16 << pad) - 1)) as usize]);
+            } else {
+                let pad = 7 - pos;
+                output.push(enc7[((z << pad) | ((1u16 << pad) - 1)) as usize]);
             }
-        }
-    };
-    let sized_bytes = bits_to_bits::resize_bytes_ex(ks.as_slice(), POINT_LEN, 8, last_bytes_bits);
-    for idx in 0..sized_bytes.len() {
-        if sized_bytes[idx].bits == 8 {
-            out_vec.push(unsafe {
-                mem::transmute::<u16, [u8; 2]>(sized_bytes[idx].bytes)[0]
-            });
         }
     }
 
+    String::from_utf16(&output).unwrap()
+}
+
+/// Decodes a base32768 string into binary data.
+pub fn decode(s: &str) -> Result<Vec<u8>, Error> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tables = &*TABLES;
+    let dt = &*tables.decode;
+
+    // Convert to UTF-16 code points
+    let cps: Vec<u16> = s.encode_utf16().collect();
+    let length = cps.len();
+
+    // Check last char
+    let last_entry = dt[*cps.last().unwrap() as usize];
+    if last_entry == lookups::INVALID {
+        return Err(Error::UnrecognisedCharacter(s.chars().next_back().unwrap()));
+    }
+    let last_is_secondary = last_entry & lookups::SECONDARY_FLAG != 0;
+    let primary_end = if last_is_secondary {
+        length - 1
+    } else {
+        length
+    };
+
+    let mut result: Vec<u8> = Vec::with_capacity(length * 2);
+
+    // Process 8-char blocks (120 bits = 15 bytes) via u128
+    let mut i = 0;
+    while i + 8 <= primary_end {
+        let e0 = dt[cps[i] as usize] as u128;
+        let e1 = dt[cps[i + 1] as usize] as u128;
+        let e2 = dt[cps[i + 2] as usize] as u128;
+        let e3 = dt[cps[i + 3] as usize] as u128;
+        let e4 = dt[cps[i + 4] as usize] as u128;
+        let e5 = dt[cps[i + 5] as usize] as u128;
+        let e6 = dt[cps[i + 6] as usize] as u128;
+        let e7 = dt[cps[i + 7] as usize] as u128;
+
+        // Batch validate: any INVALID (0xFFFF) or SECONDARY_FLAG (0x8000) set?
+        let combined = (e0 | e1 | e2 | e3 | e4 | e5 | e6 | e7) as u16;
+        if combined & lookups::SECONDARY_FLAG != 0 || combined == lookups::INVALID {
+            report_block_error(s, &cps, dt, i)?;
+        }
+
+        let v = (e0 << 105)
+            | (e1 << 90)
+            | (e2 << 75)
+            | (e3 << 60)
+            | (e4 << 45)
+            | (e5 << 30)
+            | (e6 << 15)
+            | e7;
+        result.extend_from_slice(&v.to_be_bytes()[1..16]);
+        i += 8;
+    }
+
+    // Handle remaining primary chars + optional secondary
+    let mut v: u128 = 0;
+    let mut remaining_bits: u32 = 0;
+    while i < primary_end {
+        let entry = dt[cps[i] as usize];
+        if entry == lookups::INVALID {
+            return Err(Error::UnrecognisedCharacter(
+                char::from_u32(cps[i] as u32).unwrap_or(char::REPLACEMENT_CHARACTER),
+            ));
+        }
+        if entry & lookups::SECONDARY_FLAG != 0 {
+            return Err(Error::SecondaryBeforeEnd(i));
+        }
+        v = (v << 15) | entry as u128;
+        remaining_bits += 15;
+        i += 1;
+    }
+
+    if last_is_secondary {
+        v = (v << 7) | (last_entry & 0x7F) as u128;
+        remaining_bits += 7;
+    }
+
+    // Verify padding and extract final bytes
+    let num_pad = remaining_bits % 8;
+    let num_bytes = (remaining_bits / 8) as usize;
+
+    if num_pad > 0 {
+        let pad_mask = (1u128 << num_pad) - 1;
+        if v & pad_mask != pad_mask {
+            return Err(Error::PaddingMismatch);
+        }
+        v >>= num_pad;
+    }
+
+    if num_bytes > 0 {
+        let bytes = v.to_be_bytes();
+        result.extend_from_slice(&bytes[16 - num_bytes..]);
+    }
+
+    Ok(result)
+}
+
+#[cold]
+fn report_block_error(
+    _s: &str,
+    cps: &[u16],
+    dt: &[u16; 65536],
+    block_start: usize,
+) -> Result<(), Error> {
+    for j in 0..8 {
+        let pos = block_start + j;
+        let entry = dt[cps[pos] as usize];
+        if entry == lookups::INVALID {
+            return Err(Error::UnrecognisedCharacter(
+                char::from_u32(cps[pos] as u32).unwrap_or(char::REPLACEMENT_CHARACTER),
+            ));
+        }
+        if entry & lookups::SECONDARY_FLAG != 0 {
+            return Err(Error::SecondaryBeforeEnd(pos));
+        }
+    }
     Ok(())
 }

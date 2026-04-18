@@ -1,16 +1,22 @@
 [package]
 name = "base32768"
-version = "0.1.0"
-authors = ["Dreae <dreae@dreae.onl>"]
-description = "Encodes binary data to UTF-16 text"
-homepage = "https://github.com/Dreae/base32768-rs"
-repository = "https://github.com/Dreae/base32768-rs"
-readme = "README.md"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.80.0"
+description = "Encodes binary data to base32768 UTF-16 text"
 license = "MIT"
 categories = ["encoding"]
 
+[lib]
+name = "base32768"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
-lazy_static = "0.2.8"
+pyo3 = { version = "0.28.3", features = ["extension-module", "abi3-py310"], optional = true }
+
+[features]
+default = []
+extension-module = ["pyo3"]
 
 [dev-dependencies]
-glob = "0.2.11"
+glob = "0.3"

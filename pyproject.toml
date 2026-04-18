@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "base32768-rust"
+version = "0.2.0"
+description = "Rust-accelerated base32768 binary-to-text encoding"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.maturin]
+features = ["extension-module"]
+module-name = "base32768_rs"
+python-source = "python"

@@ -1,3 +1,22 @@
+# Rust
 target/
-**/*.rs.bk
 Cargo.lock
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+.venv/
+
+# Maturin build artifacts
+*.so
+*.dylib
+*.pyd
+
+# IDE
+.idea/
+.vscode/
+uv.lock
